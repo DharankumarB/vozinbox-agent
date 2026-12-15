@@ -18,5 +18,5 @@ export default async function LoginPage({
       ? params.next
       : '/dashboard';
 
-  return <AuthForm mode="login" nextPath={next} googleError={params.oauthError === 'google'} />;
+  return <AuthForm mode="login" nextPath={next} googleOAuthError={params.oauthError} />;
 }

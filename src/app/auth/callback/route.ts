@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { createServerSupabase } from '@/lib/supabase/server';
 import { logger } from '@/lib/logger';
+import {
+  classifyGoogleOAuthError,
+  type GoogleOAuthErrorCode,
+} from '@/lib/auth/google-oauth-error';
 
 function safeNextPath(value: string | null, origin: string): string {
   if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) {
@@ -22,31 +26,54 @@ export async function GET(request: Request): Promise<NextResponse> {
   const code = url.searchParams.get('code');
   const providerError = url.searchParams.get('error');
 
-  if (providerError || !code) {
-    if (providerError && providerError !== 'access_denied') {
-      logger.warn('auth.google_oauth_denied', { error: providerError });
+  if (providerError) {
+    const errorCode = classifyGoogleOAuthError({
+      error: providerError,
+      code: url.searchParams.get('error_code'),
+      description: url.searchParams.get('error_description'),
+    });
+    if (errorCode !== 'access_denied') {
+      logger.warn('auth.google_oauth_provider_error', { errorCode });
     }
-    return NextResponse.redirect(new URL('/login?oauthError=google', url.origin));
+    return redirectToLogin(url.origin, errorCode);
   }
+
+  if (!code) return redirectToLogin(url.origin, 'invalid_callback');
 
   try {
     const supabase = await createServerSupabase();
     if (!supabase) {
-      logger.error('auth.google_oauth_unavailable', { reason: 'Supabase is not configured' });
-      return NextResponse.redirect(new URL('/login?oauthError=google', url.origin));
+      logger.error('auth.google_oauth_unavailable', { errorCode: 'missing_environment_variables' });
+      return redirectToLogin(url.origin, 'missing_environment_variables');
     }
 
-    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
     if (error) {
-      logger.warn('auth.google_oauth_exchange_failed', { error: error.message });
-      return NextResponse.redirect(new URL('/login?oauthError=google', url.origin));
+      const classified = classifyGoogleOAuthError({ code: error.code, description: error.message });
+      const errorCode =
+        classified === 'unknown' ? 'session_creation_failed' : classified;
+      logger.warn('auth.google_oauth_exchange_failed', { errorCode });
+      return redirectToLogin(url.origin, errorCode);
+    }
+
+    if (!data.session) {
+      logger.error('auth.google_oauth_session_missing', {
+        errorCode: 'session_creation_failed',
+      });
+      return redirectToLogin(url.origin, 'session_creation_failed');
     }
 
     return NextResponse.redirect(new URL(target, url.origin));
-  } catch (error) {
+  } catch {
     logger.error('auth.google_oauth_callback_failed', {
-      error: error instanceof Error ? error.message : 'Unknown OAuth callback error',
+      errorCode: 'session_creation_failed',
     });
-    return NextResponse.redirect(new URL('/login?oauthError=google', url.origin));
+    return redirectToLogin(url.origin, 'session_creation_failed');
   }
+}
+
+function redirectToLogin(origin: string, errorCode: GoogleOAuthErrorCode): NextResponse {
+  const loginUrl = new URL('/login', origin);
+  loginUrl.searchParams.set('oauthError', errorCode);
+  return NextResponse.redirect(loginUrl);
 }

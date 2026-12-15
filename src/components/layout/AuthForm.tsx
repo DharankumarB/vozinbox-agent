@@ -1,32 +1,53 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/Button';
 import { useToast } from '@/components/ui/Toast';
 import { AlertCircle } from 'lucide-react';
 import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
+import { classifyGoogleOAuthError, googleOAuthErrorMessage } from '@/lib/auth/google-oauth-error';
 
 type Mode = 'login' | 'signup' | 'reset';
 
 export function AuthForm({
   mode,
   nextPath = '/dashboard',
-  googleError = false,
+  googleOAuthError,
 }: {
   mode: Mode;
   nextPath?: string;
-  googleError?: boolean;
+  googleOAuthError?: string;
 }) {
   const router = useRouter();
   const toast = useToast();
   const [loading, setLoading] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
-  const [error, setError] = useState<string | null>(
-    googleError ? 'Google sign-in could not be completed. Please try again.' : null,
+  const [error, setError] = useState<string | null>(() =>
+    googleOAuthError ? googleOAuthErrorMessage(googleOAuthError) : null,
   );
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const fragment = window.location.hash;
+    if (!fragment) return;
+
+    const params = new URLSearchParams(fragment.slice(1));
+    if (!params.has('error') && !params.has('error_code') && !params.has('error_description')) return;
+
+    const code = classifyGoogleOAuthError({
+      error: params.get('error'),
+      code: params.get('error_code'),
+      description: params.get('error_description'),
+    });
+    setError(googleOAuthErrorMessage(code));
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${window.location.search}`,
+    );
+  }, []);
 
   const onGoogleSignIn = async () => {
     setError(null);
@@ -35,7 +56,7 @@ export function AuthForm({
     try {
       const supabase = createClient();
       if (!supabase) {
-        setError('Google sign-in is unavailable because authentication is not configured.');
+        setError(googleOAuthErrorMessage('missing_environment_variables'));
         return;
       }
 
@@ -47,10 +68,17 @@ export function AuthForm({
       });
 
       if (oauthError) {
-        setError('Unable to start Google sign-in. Please try again.');
+        const code = classifyGoogleOAuthError({
+          code: oauthError.code,
+          description: oauthError.message,
+        });
+        setError(googleOAuthErrorMessage(code));
       }
-    } catch {
-      setError('Unable to start Google sign-in. Please try again.');
+    } catch (oauthError) {
+      const code = classifyGoogleOAuthError({
+        description: oauthError instanceof Error ? oauthError.message : null,
+      });
+      setError(googleOAuthErrorMessage(code));
     } finally {
       setOauthLoading(false);
     }

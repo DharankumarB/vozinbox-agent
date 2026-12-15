@@ -1,6 +1,55 @@
 'use client';
 
-import { useState } from 'react';
+import React, { useState } from 'react';
+
+const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+const TRAILING_URL_PUNCTUATION = /[.,;:!?)}\]]+$/;
+
+function renderTextWithLinks(text: string) {
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = URL_PATTERN.exec(text)) !== null) {
+    const rawUrl = match[0];
+    const url = rawUrl.replace(TRAILING_URL_PUNCTUATION, '');
+    const punctuation = rawUrl.slice(url.length);
+    if (!url) continue;
+
+    if (match.index > cursor) parts.push(text.slice(cursor, match.index));
+    try {
+      const parsed = new URL(url);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password) {
+        const readableUrl = `${parsed.origin}${parsed.pathname}`;
+        const label =
+          url.length > 100
+            ? `${readableUrl.slice(0, 90)}${readableUrl.length > 90 ? '…' : ''}${parsed.search || parsed.hash ? '?…' : ''}`
+            : url;
+        parts.push(
+          <a
+            key={`${match.index}-${url}`}
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Open link to ${parsed.host}${parsed.search ? ', query parameters omitted from display' : ''}`}
+            className="break-all text-violet-300 underline underline-offset-2"
+          >
+            {label}
+          </a>,
+        );
+      } else {
+        parts.push(rawUrl);
+      }
+    } catch {
+      parts.push(rawUrl);
+    }
+    if (punctuation) parts.push(punctuation);
+    cursor = match.index + rawUrl.length;
+  }
+
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
+}
 
 export function EmailBody({ text, html }: { text: string | null; html: string | null }) {
   const [showFormatted, setShowFormatted] = useState(false);
@@ -16,7 +65,9 @@ export function EmailBody({ text, html }: { text: string | null; html: string | 
   return (
     <div className="space-y-3">
       {text ? (
-        <div className="whitespace-pre-wrap break-anywhere text-sm leading-relaxed text-mist-200">{text}</div>
+        <div className="whitespace-pre-wrap break-anywhere text-sm leading-relaxed text-mist-200">
+          {renderTextWithLinks(text)}
+        </div>
       ) : null}
       {html ? (
         <>

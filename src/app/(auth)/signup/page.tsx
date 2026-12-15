@@ -13,5 +13,5 @@ export default async function SignupPage({
   const user = await getCurrentUser();
   if (user) redirect('/dashboard');
   const params = await searchParams;
-  return <AuthForm mode="signup" googleError={params.oauthError === 'google'} />;
+  return <AuthForm mode="signup" googleOAuthError={params.oauthError} />;
 }
