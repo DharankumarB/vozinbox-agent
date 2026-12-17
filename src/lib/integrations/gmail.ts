@@ -391,17 +391,28 @@ async function gmailFetch<T>(
     }
   }
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
-      cache: 'no-store',
-    });
-  } catch (error) {
-    throw new AppError('NETWORK', {
-      message: 'Gmail API unreachable',
-      cause: error,
-    });
+  let response: Response | null = null;
+  let networkError: unknown;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      response = await fetch(url, {
+        headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+        cache: 'no-store',
+      });
+      const quotaResponse = response.status === 429 || response.status === 503 ||
+        (response.status === 403 && /quota|rate/i.test(await response.clone().text().catch(() => '')));
+      if (!quotaResponse || attempt === 3) break;
+      const retryAfter = Number(response.headers.get('retry-after'));
+      await response.body?.cancel().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, retryAfter > 0 ? retryAfter * 1000 : 250 * 2 ** attempt)));
+    } catch (error) {
+      networkError = error;
+      if (attempt === 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+    }
+  }
+  if (!response) {
+    throw new AppError('NETWORK', { message: 'Gmail API unreachable after bounded retries', cause: networkError });
   }
 
   if (!response.ok) {
@@ -417,6 +428,9 @@ async function gmailFetch<T>(
       throw new AppError('PROVIDER_RATE_LIMITED', {
         message: `Gmail API 403 (rate): ${detail.slice(0, 200)}`,
       });
+    }
+    if (status === 429 || status === 503) {
+      throw new AppError('PROVIDER_RATE_LIMITED', { message: `Gmail API returned ${status}: ${detail.slice(0, 200)}` });
     }
     if (status === 404) {
       throw new AppError('NOT_FOUND', { message: `Gmail API 404 for ${path}` });
@@ -498,6 +512,7 @@ export async function listMessageIds(
 
 export interface GmailHistoryResult {
   historyId: string | null;
+  nextPageToken: string | null;
   newMessageIds: string[];
   changedMessageIds: string[];
   expired: boolean;
@@ -508,10 +523,12 @@ export async function listHistory(
   accessToken: string,
   startHistoryId: string,
   maxResults = 50,
+  pageToken?: string,
 ): Promise<GmailHistoryResult> {
   try {
     const payload = await gmailFetch<{
       historyId?: string;
+      nextPageToken?: string;
       history?: Array<{
         messagesAdded?: Array<{ message?: { id?: string } }>;
         labelsAdded?: Array<{ message?: { id?: string } }>;
@@ -521,6 +538,7 @@ export async function listHistory(
       startHistoryId,
       historyTypes: ['messageAdded', 'labelAdded', 'labelRemoved'],
       maxResults,
+      pageToken,
     });
 
     const ids = new Set<string>();
@@ -535,6 +553,7 @@ export async function listHistory(
     }
     return {
       historyId: payload.historyId ?? null,
+      nextPageToken: payload.nextPageToken ?? null,
       newMessageIds: [...ids],
       changedMessageIds: [...changedIds],
       expired: false,
@@ -544,7 +563,7 @@ export async function listHistory(
     // Gmail returns 404 when the historyId is too old to be useful.
     if (appError.code === 'NOT_FOUND' || /404/.test(appError.message)) {
       logger.warn('gmail.history_expired', { startHistoryId });
-      return { historyId: null, newMessageIds: [], changedMessageIds: [], expired: true };
+      return { historyId: null, nextPageToken: null, newMessageIds: [], changedMessageIds: [], expired: true };
     }
     throw appError;
   }
@@ -698,6 +717,18 @@ interface GmailPart {
 
 const MAX_BODY_CHARS = 200_000;
 
+/** Clean decoded message text without recursively interpreting entities. */
+function normaliseEmailText(value: string): string {
+  return value
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u034F\u200B\u200C\u200D\u2060\uFEFF]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\t ]+\n/g, '\n')
+    .replace(/\n{4,}/g, '\n\n\n')
+    .trim();
+}
+
 export function parseGmailMessage(message: GmailApiMessage): ParsedGmailMessage {
   if (!message.id) {
     throw new AppError('MALFORMED_EMAIL', {
@@ -712,6 +743,8 @@ export function parseGmailMessage(message: GmailApiMessage): ParsedGmailMessage 
   const attachments = collectAttachments(message.payload);
 
   const { text, html } = collectBodies(message.payload);
+  const safeText = normaliseEmailText(text);
+  const safeHtml = normaliseEmailText(html);
 
   return {
     providerMessageId: message.id,
@@ -722,8 +755,8 @@ export function parseGmailMessage(message: GmailApiMessage): ParsedGmailMessage 
     recipients: to,
     subject: headers.subject ?? null,
     snippet: message.snippet ?? null,
-    bodyText: text.length > 0 ? text.slice(0, MAX_BODY_CHARS) : htmlToText(html).slice(0, MAX_BODY_CHARS),
-    bodyHtml: html.length > 0 ? sanitizeHtml(html).slice(0, MAX_BODY_CHARS) : null,
+    bodyText: safeText.length > 0 ? normaliseEmailText(decodeHtmlEntitiesOnce(safeText)).slice(0, MAX_BODY_CHARS) : htmlToText(safeHtml).slice(0, MAX_BODY_CHARS),
+    bodyHtml: safeHtml.length > 0 ? sanitizeHtml(safeHtml).slice(0, MAX_BODY_CHARS) : null,
     receivedAt: message.internalDate
       ? new Date(Number(message.internalDate)).toISOString()
       : new Date().toISOString(),
@@ -793,8 +826,8 @@ function collectBodies(part: GmailPart | undefined): { text: string; html: strin
 
     if (data && !node.filename) {
       const decoded = decodeMimePart(data, node.headers);
-      if (mime === 'text/plain' && text.length < MAX_BODY_CHARS) text += decoded;
-      else if (mime === 'text/html' && html.length < MAX_BODY_CHARS) html += decoded;
+      if (mime === 'text/plain' && text.length < MAX_BODY_CHARS) text += `${text ? '\n' : ''}${decoded}`;
+      else if (mime === 'text/html' && html.length < MAX_BODY_CHARS) html += `${html ? '\n' : ''}${decoded}`;
     }
     for (const child of node.parts ?? []) walk(child);
   };
@@ -814,7 +847,25 @@ function decodeMimePart(data: string, headers: GmailPart['headers']): string {
       // Unknown or malformed charset labels fall back to UTF-8 for readable text.
     }
   }
-  return bytes.toString('utf8');
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+/** Decode numeric references and common HTML names once; unknown names remain intact. */
+export function decodeHtmlEntitiesOnce(value: string): string {
+  const named: Record<string, string> = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0',
+    ndash: '\u2013', mdash: '\u2014', hellip: '\u2026', rsquo: '\u2019', lsquo: '\u2018',
+    rdquo: '\u201d', ldquo: '\u201c', copy: '\u00a9', reg: '\u00ae', trade: '\u2122',
+  };
+  return value.replace(/&(#(?:x[\da-f]+|\d+)|[a-z][a-z\d]+);/gi, (entity, name: string) => {
+    if (name[0] === '#') {
+      const hex = /^#x/i.test(name);
+      const number = Number.parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+      if (!Number.isFinite(number) || number <= 0 || number > 0x10ffff || (number >= 0xd800 && number <= 0xdfff)) return '\uFFFD';
+      return String.fromCodePoint(number);
+    }
+    return named[name.toLowerCase()] ?? entity;
+  });
 }
 
 export function decodeBase64Url(data: string): string {
@@ -833,23 +884,17 @@ export function decodeBase64UrlBytes(data: string): Buffer {
 /** Minimal, dependency-free HTML → text conversion for search and analysis. */
 export function htmlToText(html: string): string {
   if (!html) return '';
-  return html
+  const text = html
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
     .replace(/<li[^>]*>/gi, '• ')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&[a-z]+;/gi, ' ')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  return normaliseEmailText(decodeHtmlEntitiesOnce(text));
 }
 
 export function parseAddress(value: string): { name: string | null; email: string | null } {

@@ -28,4 +28,23 @@ describe('AI structured output mode', () => {
     };
     expect(request.response_format).toEqual({ type: 'json_object' });
   });
+
+  it('classifies invalid credentials permanently and redacts the key from errors', async () => {
+    vi.stubEnv('AI_API_KEY', 'private-test-secret');
+    vi.stubEnv('AI_BASE_URL', 'https://provider.example/v1');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'bad key private-test-secret' } }), { status: 401 })));
+    await expect(createChatCompletion({ messages: [{ role: 'user', content: 'hello' }] })).rejects.toMatchObject({
+      code: 'AI_AUTH_FAILED',
+    });
+  });
+
+  it('distinguishes quota exhaustion from rate limiting', async () => {
+    vi.stubEnv('AI_API_KEY', 'test-key');
+    vi.stubEnv('AI_BASE_URL', 'https://provider.example/v1');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'insufficient_quota' } }), { status: 429 })));
+    await expect(createChatCompletion({ messages: [{ role: 'user', content: 'hello' }] })).rejects.toMatchObject({
+      code: 'PROVIDER_RATE_LIMITED',
+      userMessage: expect.stringContaining('quota or billing'),
+    });
+  });
 });

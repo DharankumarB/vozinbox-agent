@@ -21,6 +21,8 @@ export const GET = withUser(async ({ auth }) => {
       email: account.email_address,
       status: account.status,
       lastSyncAt: account.last_sync_at,
+      lastSyncAttemptAt: account.last_sync_attempt_at,
+      lastSyncFailedAt: account.last_sync_failed_at,
       lastSyncStatus: account.last_sync_status,
       lastSyncError: account.last_sync_error,
     })),

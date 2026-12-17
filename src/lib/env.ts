@@ -164,6 +164,16 @@ export function agentLimits() {
   };
 }
 
+export function analysisQueueLimits() {
+  requireServer();
+  const concurrency = Number(read('ANALYSIS_QUEUE_CONCURRENCY') ?? '4');
+  const batchSize = Number(read('ANALYSIS_QUEUE_BATCH_SIZE') ?? '8');
+  return {
+    concurrency: Math.max(1, Math.min(Number.isFinite(concurrency) ? concurrency : 4, 8)),
+    batchSize: Math.max(1, Math.min(Number.isFinite(batchSize) ? batchSize : 8, 50)),
+  };
+}
+
 /**
  * Capability report surfaced in the UI so the product never pretends an
  * integration or AI provider is connected when it is not (§67).

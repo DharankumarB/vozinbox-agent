@@ -234,6 +234,72 @@ describe('notifications', () => {
   });
 });
 
+describe('distributed coordination and analysis queue', () => {
+  it('allows one concurrent account sync owner and recovers an expired lock', async () => {
+    const account = await store.createAccount({
+      user_id: USER_A,
+      provider: 'gmail',
+      provider_account_id: 'lock-test',
+      email_address: 'lock@example.com',
+      display_name: null,
+      scopes: [],
+      status: 'CONNECTED',
+    });
+    const attempts = await Promise.all([
+      store.acquireAccountSyncLock(account.id, USER_A, 'worker-a', 60),
+      store.acquireAccountSyncLock(account.id, USER_A, 'worker-b', 60),
+    ]);
+    expect(attempts.filter(Boolean)).toHaveLength(1);
+    await store.releaseAccountSyncLock(account.id, attempts[0] ? 'worker-a' : 'worker-b');
+    expect(await store.acquireAccountSyncLock(account.id, USER_A, 'worker-c', 0)).toBe(true);
+    expect(await store.acquireAccountSyncLock(account.id, USER_A, 'worker-d', 60)).toBe(true);
+    await store.releaseAccountSyncLock(account.id, 'worker-d');
+    const secondAccount = await store.createAccount({
+      user_id: USER_A, provider: 'gmail', provider_account_id: 'lock-test-2',
+      email_address: 'second@example.com', display_name: null, scopes: [], status: 'CONNECTED',
+    });
+    expect(await store.acquireAccountSyncLock(account.id, USER_A, 'worker-e', 60)).toBe(true);
+    expect(await store.acquireAccountSyncLock(secondAccount.id, USER_A, 'worker-f', 60)).toBe(true);
+    await store.releaseAccountSyncLock(account.id, 'worker-e');
+    await store.releaseAccountSyncLock(secondAccount.id, 'worker-f');
+  });
+
+  it('deduplicates analysis jobs and recovers claims after a worker lease expires', async () => {
+    const input = await store.upsertEmail(emailInput({ user_id: USER_A }));
+    await store.enqueueAnalysisJob(USER_A, input.id, 'queue-test-v1');
+    await store.enqueueAnalysisJob(USER_A, input.id, 'queue-test-v1');
+
+    const [first] = await store.claimAnalysisJobs('worker-a', 1, 0);
+    expect(first?.attempts).toBe(1);
+    const [recovered] = await store.claimAnalysisJobs('worker-b', 1, 60);
+    expect(recovered?.id).toBe(first?.id);
+    expect(recovered?.attempts).toBe(2);
+    await store.settleAnalysisJob(recovered!.id, 'worker-b', {
+      retryAt: new Date(Date.now() - 1).toISOString(), error: 'Temporary provider failure', permanent: false,
+    });
+    const [retried] = await store.claimAnalysisJobs('worker-c', 1, 60);
+    expect(retried?.id).toBe(first?.id);
+    expect(retried?.attempts).toBe(3);
+    await store.settleAnalysisJob(retried!.id, 'worker-c', { retryAt: null, error: null, permanent: false });
+    expect(await store.claimAnalysisJobs('worker-d', 1, 60)).toHaveLength(0);
+  });
+
+  it('automatically requeues a credential failure after AI configuration changes', async () => {
+    const email = await store.upsertEmail(emailInput({ user_id: USER_A }));
+    await store.enqueueAnalysisJob(USER_A, email.id, 'credential-retry-v1');
+    const [job] = await store.claimAnalysisJobs('worker-old-config', 1, 60, 'old-config-hash');
+    await store.settleAnalysisJob(job!.id, 'worker-old-config', {
+      retryAt: null,
+      error: 'AI provider analysis failed (AI_AUTH_FAILED).',
+      permanent: true,
+      configFingerprint: 'old-config-hash',
+    });
+    expect(await store.claimAnalysisJobs('worker-same-config', 1, 60, 'old-config-hash')).toHaveLength(0);
+    const [retried] = await store.claimAnalysisJobs('worker-fixed-config', 1, 60, 'new-config-hash');
+    expect(retried?.id).toBe(job?.id);
+  });
+});
+
 describe('data deletion', () => {
   it('removes every record for one user and leaves the other untouched', async () => {
     const counts = await store.deleteAllUserData(USER_A);

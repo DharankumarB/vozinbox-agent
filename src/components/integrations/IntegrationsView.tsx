@@ -93,18 +93,13 @@ export function IntegrationsView({
     try {
       const response = await fetch('/api/integrations/gmail/reprocess', { method: 'POST' });
       const payload = (await response.json()) as
-        | { ok: true; data: { analysed: number; failed: number; total: number } }
+        | { ok: true; data: { queued: number; total: number } }
         | { ok: false; error: { message: string } };
       if (!payload.ok) {
         toast.push(payload.error.message, 'error');
         return;
       }
-      toast.push(
-        `Re-analysed ${payload.data.analysed} of ${payload.data.total} messages${
-          payload.data.failed > 0 ? ` (${payload.data.failed} failed)` : ''
-        }.`,
-        payload.data.failed > 0 ? 'info' : 'success',
-      );
+      toast.push(`Queued ${payload.data.queued} of ${payload.data.total} messages for re-analysis.`, 'success');
       router.refresh();
     } catch {
       toast.push('Unable to complete this action. Please try again.', 'error');
@@ -216,6 +211,18 @@ export function IntegrationsView({
                           {account.last_sync_at ? relativeTime(account.last_sync_at) : 'never'}
                         </dd>
                       </div>
+                      {account.last_sync_attempt_at ? (
+                        <div>
+                          <dt className="inline">Last attempt: </dt>
+                          <dd className="inline text-mist-400">{relativeTime(account.last_sync_attempt_at)}</dd>
+                        </div>
+                      ) : null}
+                      {account.last_sync_failed_at ? (
+                        <div>
+                          <dt className="inline">Last failed sync: </dt>
+                          <dd className="inline text-critical">{relativeTime(account.last_sync_failed_at)}</dd>
+                        </div>
+                      ) : null}
                       <div>
                         <dt className="inline">Incremental cursor: </dt>
                         <dd className="inline text-mist-400">

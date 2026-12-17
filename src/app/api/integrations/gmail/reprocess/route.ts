@@ -1,6 +1,6 @@
 import { jsonOk, withUser } from '@/lib/api';
 import { getStore } from '@/lib/store';
-import { analyzeStoredEmail } from '@/lib/services/agent';
+import { analysisVersion } from '@/lib/env';
 import { AppError } from '@/lib/errors';
 
 /**
@@ -10,7 +10,6 @@ import { AppError } from '@/lib/errors';
 export const POST = withUser(
   async ({ auth }) => {
     const store = await getStore();
-    const preferences = await store.getPreferences(auth.id);
     const page = await store.listInbox({ userId: auth.id, limit: 10, sort: 'NEWEST' });
 
     if (page.items.length === 0) {
@@ -20,22 +19,12 @@ export const POST = withUser(
       });
     }
 
-    let analysed = 0;
-    let failed = 0;
     for (const item of page.items) {
-      const result = await analyzeStoredEmail({
-        store,
-        userId: auth.id,
-        email: item.email,
-        preferences,
-        timezone: auth.timezone,
-        trigger: 'REPROCESS',
-      });
-      if (result.status === 'FAILED') failed += 1;
-      else analysed += 1;
+      await store.enqueueAnalysisJob(auth.id, item.email.id, analysisVersion(), true);
+      await store.updateEmail(auth.id, item.email.id, { analysis_state: 'PENDING' });
     }
 
-    return jsonOk({ analysed, failed, total: page.items.length });
+    return jsonOk({ queued: page.items.length, total: page.items.length });
   },
   { rateLimit: 'aiAnalysis' },
 );

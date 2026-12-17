@@ -20,6 +20,8 @@ export type AppErrorCode =
   | 'PROVIDER_ERROR'
   | 'NETWORK'
   | 'AI_FAILED'
+  | 'AI_AUTH_FAILED'
+  | 'AI_ACCESS_DENIED'
   | 'AI_INVALID_OUTPUT'
   | 'AI_UNAVAILABLE'
   | 'PARTIAL_SYNC'
@@ -43,6 +45,8 @@ const FRIENDLY: Record<AppErrorCode, string> = {
   PROVIDER_ERROR: 'Your email provider returned an error. Please try again.',
   NETWORK: 'A network problem interrupted the request. Please try again.',
   AI_FAILED: 'The AI analysis could not be completed for this message.',
+  AI_AUTH_FAILED: 'The AI provider rejected its API key. Check the server configuration.',
+  AI_ACCESS_DENIED: 'The AI provider denied access to the configured model or project.',
   AI_INVALID_OUTPUT: 'The AI returned an unexpected result, so nothing was saved.',
   AI_UNAVAILABLE: 'The AI service is not available right now.',
   PARTIAL_SYNC: 'Some messages could not be synced. The rest were saved.',

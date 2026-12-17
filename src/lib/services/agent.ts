@@ -1,6 +1,8 @@
 import 'server-only';
 
-import { agentLimits } from '@/lib/env';
+import { createHash, randomUUID } from 'node:crypto';
+import { agentLimits, analysisVersion, aiConfig } from '@/lib/env';
+import { isAIConfigured } from '@/lib/ai/provider';
 import { AppError, isAppError, toAppError } from '@/lib/errors';
 import { logger } from '@/lib/logger';
 import { runEmailPipeline, type PipelineResult } from '@/lib/ai/pipeline';
@@ -40,7 +42,7 @@ export async function syncAccount(input: {
   preferences: UserPreferences;
   limit?: number;
 }): Promise<SyncSummary> {
-  const { store, userId, account, timezone, preferences } = input;
+  const { store, userId, account, preferences } = input;
   const limits = agentLimits();
   const limit = Math.min(input.limit ?? limits.maxEmailsPerSync, 100);
 
@@ -77,6 +79,14 @@ export async function syncAccount(input: {
     payload: { accountId: account.id, incremental: Boolean(account.last_history_id) },
   });
 
+  const syncLockToken = randomUUID();
+  const hasSyncLock = await store.acquireAccountSyncLock(account.id, userId, syncLockToken, 360);
+  if (!hasSyncLock) {
+    summary.status = 'SKIPPED';
+    summary.message = 'Another synchronization is already running for this account.';
+    return summary;
+  }
+
   try {
     const accessToken = await getAccessToken(store, userId, account);
 
@@ -84,41 +94,63 @@ export async function syncAccount(input: {
     let messageIds: string[] = [];
     let changedMessageIds: string[] = [];
     let nextHistoryId: string | null = account.last_history_id;
-    let usedFallback = false;
+    let nextSyncCursor: Record<string, unknown> = {};
+    const cursor = account.sync_cursor ?? {};
+    let retrySyncCursor: Record<string, unknown> = { ...cursor };
+    let initialHistoryId = typeof cursor.initial_history_id === 'string' ? cursor.initial_history_id : null;
 
     if (account.last_history_id) {
-      const history = await listHistory(accessToken, account.last_history_id, limit);
+      const historyStartId = typeof cursor.history_start_id === 'string' ? cursor.history_start_id : account.last_history_id;
+      const historyPageToken = typeof cursor.history_page_token === 'string' ? cursor.history_page_token : undefined;
+      const history = await listHistory(accessToken, historyStartId, limit, historyPageToken);
       if (history.expired) {
-        usedFallback = true;
+        const profile = await getGmailProfile(accessToken);
+        initialHistoryId = profile.historyId;
+        const after = account.last_sync_at
+          ? Math.floor(Date.parse(account.last_sync_at) / 1000) - 300
+          : Math.floor(Date.now() / 1000) - 14 * 86_400;
+        retrySyncCursor = { initial_history_id: initialHistoryId, initial_sync_after: after };
+        const listed = await listMessageIds(accessToken, { query: `after:${after} -in:chats`, maxResults: limit });
+        messageIds = listed.messages.map((message) => message.id);
         nextHistoryId = null;
+        if (listed.nextPageToken) nextSyncCursor = { initial_history_id: initialHistoryId, initial_sync_after: after, initial_sync_page_token: listed.nextPageToken };
+        else nextHistoryId = initialHistoryId;
       } else {
         messageIds = history.newMessageIds;
         changedMessageIds = history.changedMessageIds;
-        nextHistoryId = history.historyId ?? account.last_history_id;
+        if (history.nextPageToken) {
+          nextHistoryId = account.last_history_id;
+          nextSyncCursor = { history_start_id: historyStartId, history_page_token: history.nextPageToken };
+        } else {
+          nextHistoryId = history.historyId ?? account.last_history_id;
+        }
       }
     } else {
-      usedFallback = true;
-    }
-
-    if (usedFallback) {
-      // Fallback: bounded by time, never a whole-mailbox download.
-      const after = account.last_sync_at
-        ? Math.floor(Date.parse(account.last_sync_at) / 1000) - 300
-        : Math.floor(Date.now() / 1000) - 14 * 86_400;
+      const after = typeof cursor.initial_sync_after === 'number'
+        ? cursor.initial_sync_after
+        : account.last_sync_at
+          ? Math.floor(Date.parse(account.last_sync_at) / 1000) - 300
+          : Math.floor(Date.now() / 1000) - 14 * 86_400;
+      initialHistoryId ??= (typeof cursor.initial_history_id === 'string' ? cursor.initial_history_id : null)
+        ?? (await getGmailProfile(accessToken)).historyId;
+      retrySyncCursor = { initial_history_id: initialHistoryId, initial_sync_after: after };
       const listed = await listMessageIds(accessToken, {
         query: `after:${after} -in:chats`,
         maxResults: limit,
+        pageToken: typeof cursor.initial_sync_page_token === 'string' ? cursor.initial_sync_page_token : undefined,
       });
       messageIds = listed.messages.map((message) => message.id);
+      nextHistoryId = listed.nextPageToken ? null : initialHistoryId;
+      if (listed.nextPageToken) {
+        nextSyncCursor = { initial_history_id: initialHistoryId, initial_sync_after: after, initial_sync_page_token: listed.nextPageToken };
+      }
     }
 
-    messageIds = [...new Set([...messageIds, ...changedMessageIds])].slice(0, limit);
+    messageIds = [...new Set([...messageIds, ...changedMessageIds])];
     summary.fetched = messageIds.length;
 
     // ── 2. Fetch, normalise and store ────────────────────────────────────────
     const touchedThreadIds = new Set<string>();
-    const pendingAnalysis: Email[] = [];
-
     for (const messageId of messageIds) {
       try {
         const parsed = await getMessage(accessToken, messageId);
@@ -138,6 +170,7 @@ export async function syncAccount(input: {
         });
         touchedThreadIds.add(thread.id);
 
+        const existingEmail = await store.getEmailByProviderMessage(userId, 'gmail', parsed.providerMessageId);
         const email = await store.upsertEmail({
           user_id: userId,
           account_id: account.id,
@@ -164,10 +197,9 @@ export async function syncAccount(input: {
 
         const alreadyAnalyzed = email.analysis_state === 'ANALYZED' && email.analyzed_at !== null;
         if (!alreadyAnalyzed && preferences.auto_analyze_new_emails) {
-          pendingAnalysis.push(email);
-        } else {
-          summary.created += alreadyAnalyzed ? 0 : 1;
+          await store.enqueueAnalysisJob(userId, email.id, analysisVersion());
         }
+        if (!existingEmail) summary.created += 1;
       } catch (error) {
         const appError = toAppError(error, 'PROVIDER_ERROR');
         if (summary.failures.length < MAX_FAILURES_REPORTED) {
@@ -200,50 +232,30 @@ export async function syncAccount(input: {
     }
 
     // ── 4. Analyse ───────────────────────────────────────────────────────────
-    for (const email of pendingAnalysis) {
-      const result = await analyzeStoredEmail({
-        store,
-        userId,
-        email,
-        preferences,
-        timezone,
-        trigger: 'SYNC',
-      });
-      if (result.status === 'FAILED') {
-        summary.status = summary.status === 'SUCCESS' ? 'PARTIAL' : summary.status;
-        continue;
-      }
-      summary.analyzed += 1;
-      if (result.taskId) summary.taskSuggestions += 1;
-      summary.notifications += result.notifications;
-      summary.changes += result.changes.length;
-      summary.created += 1;
-    }
-
     // ── 5. Persist sync state ────────────────────────────────────────────────
-    // When the cursor was absent or had expired, adopt the mailbox's current
-    // historyId so the next run is incremental (§26).
-    if (!nextHistoryId) {
-      try {
-        const profile = await getGmailProfile(accessToken);
-        nextHistoryId = profile.historyId ?? null;
-      } catch (error) {
-        logger.warn('sync.history_id_unavailable', { accountId: account.id, detail: toAppError(error).message });
-      }
+    // Keep the same page checkpoint on partial failure; retrying is safe because
+    // message ids are upserted with a provider-level unique constraint.
+    if (summary.failures.length > 0) {
+      nextHistoryId = typeof retrySyncCursor.initial_history_id === 'string' ? null : account.last_history_id;
+      nextSyncCursor = retrySyncCursor;
     }
 
+    const syncCompletedAt = new Date().toISOString();
     await store.updateAccount(userId, account.id, {
-      last_sync_at: new Date().toISOString(),
+      last_sync_at: summary.status === 'SUCCESS' ? syncCompletedAt : account.last_sync_at,
+      last_sync_attempt_at: syncCompletedAt,
+      last_sync_failed_at: summary.status === 'SUCCESS' ? account.last_sync_failed_at : syncCompletedAt,
       last_sync_status: summary.status,
       last_sync_error: summary.failures.length > 0 ? summary.failures.map((failure) => failure.reason).join('; ') : null,
       last_history_id: nextHistoryId,
+      sync_cursor: nextSyncCursor,
       status: summary.status === 'FAILED' ? 'ERROR' : 'CONNECTED',
     });
 
     summary.message =
       summary.fetched === 0
         ? 'No new or changed messages.'
-        : `${summary.fetched} message(s) synchronized, ${summary.analyzed} analysed.`;
+        : `${summary.fetched} message(s) synchronized; analysis queued separately.`;
 
     await store.logAgentAction({
       user_id: userId,
@@ -259,7 +271,7 @@ export async function syncAccount(input: {
       payload: {
         accountId: account.id,
         fetched: summary.fetched,
-        analyzed: summary.analyzed,
+        analysisQueued: summary.created,
         failures: summary.failures.length,
       },
     });
@@ -269,7 +281,7 @@ export async function syncAccount(input: {
       accountId: account.id,
       status: summary.status,
       fetched: summary.fetched,
-      analyzed: summary.analyzed,
+      analysisQueued: summary.created,
       failures: summary.failures.length,
     });
 
@@ -280,6 +292,8 @@ export async function syncAccount(input: {
     summary.message = appError.userMessage;
 
     await store.updateAccount(userId, account.id, {
+      last_sync_attempt_at: new Date().toISOString(),
+      last_sync_failed_at: new Date().toISOString(),
       last_sync_status: 'FAILED',
       last_sync_error: appError.message,
       status: appError.code === 'TOKEN_REVOKED' || appError.code === 'TOKEN_EXPIRED' ? 'ERROR' : account.status,
@@ -300,6 +314,8 @@ export async function syncAccount(input: {
 
     logger.error('sync.failed', { userId, accountId: account.id, code: appError.code, detail: appError.message });
     return summary;
+  } finally {
+    await store.releaseAccountSyncLock(account.id, syncLockToken);
   }
 }
 
@@ -373,6 +389,78 @@ export async function analyzeEmailById(input: {
     timezone: input.timezone,
     trigger: input.force ? 'REPROCESS' : 'MANUAL',
   });
+}
+
+/** Claim and run a bounded batch of analysis jobs. Claims are atomic in Postgres. */
+export async function processAnalysisQueue(store: Store, options: { limit?: number; concurrency?: number } = {}) {
+  const workerToken = randomUUID();
+  const config = aiConfig();
+  const configFingerprint = config
+    ? createHash('sha256').update(`${config.apiKey}\n${config.baseUrl}\n${config.model}\n${process.env.AGENT_ANALYSIS_CONFIG_VERSION ?? ''}`).digest('hex')
+    : null;
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? 3, 8));
+  const maxJobs = Math.max(1, Math.min(options.limit ?? 12, 50));
+  let claimed = 0;
+  let completed = 0;
+  let failed = 0;
+
+  while (claimed < maxJobs) {
+    const jobs = await store.claimAnalysisJobs(workerToken, Math.min(concurrency, maxJobs - claimed), 600, configFingerprint);
+    if (jobs.length === 0) break;
+    claimed += jobs.length;
+    await Promise.all(jobs.map(async (job) => {
+    try {
+      const email = await store.getEmail(job.user_id, job.email_id);
+      if (!email) {
+        await store.settleAnalysisJob(job.id, workerToken, { retryAt: null, error: 'Email was deleted before analysis.', permanent: true });
+        failed += 1;
+        return;
+      }
+      const storedAnalysis = await store.getAnalysis(job.user_id, job.email_id);
+      if (email.analysis_state === 'ANALYZED' && storedAnalysis?.analysis_version === job.analysis_version &&
+        (storedAnalysis.analysis_source === 'AI_PROVIDER' || !isAIConfigured())) {
+        await store.settleAnalysisJob(job.id, workerToken, { retryAt: null, error: null, permanent: false });
+        completed += 1;
+        return;
+      }
+      const preferences = await store.getPreferences(job.user_id);
+      const profile = await store.getProfile(job.user_id);
+      const result = await analyzeStoredEmail({ store, userId: job.user_id, email, preferences, timezone: profile?.timezone ?? 'Asia/Kolkata', trigger: 'CRON' });
+      const degradedCode = result.analysis?.grounding_report.notes
+        .map((note) => /AI analysis failed \(([^)]+)\)/.exec(note)?.[1])
+        .find(Boolean);
+      if (result.status === 'FAILED' || (isAIConfigured() && degradedCode)) {
+        const error = result.error?.message ?? `AI provider analysis failed (${degradedCode ?? 'unknown error'}).`;
+        const code = result.error?.code ?? degradedCode;
+        const permanent = code === 'AI_AUTH_FAILED' || code === 'AI_ACCESS_DENIED' || /HTTP 401|invalid api key|invalid credentials/i.test(error);
+        const retry = !permanent && job.attempts < 8;
+        await store.settleAnalysisJob(job.id, workerToken, {
+          retryAt: retry ? new Date(Date.now() + Math.min(60, 2 ** job.attempts) * 60_000).toISOString() : null,
+          error,
+          permanent,
+          configFingerprint: permanent ? configFingerprint : null,
+        });
+        failed += 1;
+      } else {
+        await store.settleAnalysisJob(job.id, workerToken, { retryAt: null, error: null, permanent: false });
+        completed += 1;
+      }
+    } catch (error) {
+      const appError = toAppError(error, 'AI_FAILED');
+      const permanent = appError.code === 'AI_AUTH_FAILED' || appError.code === 'AI_ACCESS_DENIED' || /HTTP 401|invalid api key|invalid credentials/i.test(appError.message);
+      const retry = !permanent && job.attempts < 8;
+      await store.settleAnalysisJob(job.id, workerToken, {
+        retryAt: retry ? new Date(Date.now() + Math.min(60, 2 ** job.attempts) * 60_000).toISOString() : null,
+        error: appError.message,
+        permanent,
+        configFingerprint: permanent ? configFingerprint : null,
+      });
+      failed += 1;
+      logger.error('analysis.job_failed', { jobId: job.id, userId: job.user_id, emailId: job.email_id, code: appError.code });
+    }
+    }));
+  }
+  return { claimed, completed, failed };
 }
 
 /** Sync every connected account for a user. */

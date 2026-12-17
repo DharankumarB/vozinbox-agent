@@ -315,6 +315,26 @@ export interface DuplicateCandidateQuery {
   excludeTaskId?: string | null;
 }
 
+export interface AnalysisJob {
+  id: string;
+  user_id: string;
+  email_id: string;
+  analysis_version: string;
+  attempts: number;
+}
+
+export interface BackgroundJobRunInput {
+  worker: 'gmail-sync' | 'email-analysis';
+  started_at: string;
+  finished_at: string;
+  status: 'SUCCESS' | 'PARTIAL' | 'FAILED';
+  duration_ms: number;
+  accounts_processed: number;
+  emails_imported: number;
+  failed_accounts: string[];
+  next_scheduled_at: string;
+}
+
 // ── Store contract ───────────────────────────────────────────────────────────
 
 export interface Store {
@@ -343,6 +363,14 @@ export interface Store {
   getCredentials(userId: string, accountId: string): Promise<StoredCredentials | null>;
   deleteCredentials(userId: string, accountId: string): Promise<void>;
 
+  // Distributed work coordination. Production implementations use atomic RPCs.
+  acquireAccountSyncLock(accountId: string, userId: string, token: string, leaseSeconds: number): Promise<boolean>;
+  releaseAccountSyncLock(accountId: string, token: string): Promise<void>;
+  enqueueAnalysisJob(userId: string, emailId: string, analysisVersion: string, retryFailed?: boolean): Promise<void>;
+  claimAnalysisJobs(workerToken: string, limit: number, leaseSeconds: number, configFingerprint?: string | null): Promise<AnalysisJob[]>;
+  settleAnalysisJob(jobId: string, workerToken: string, result: { retryAt: string | null; error: string | null; permanent: boolean; configFingerprint?: string | null }): Promise<void>;
+  logBackgroundJob(input: BackgroundJobRunInput): Promise<void>;
+
   // Threads
   upsertThread(input: NewThreadInput): Promise<EmailThread>;
   getThread(userId: string, threadId: string): Promise<EmailThread | null>;
@@ -355,6 +383,7 @@ export interface Store {
 
   // Emails
   upsertEmail(input: NewEmailInput): Promise<Email>;
+  getEmailByProviderMessage(userId: string, provider: 'gmail' | 'outlook', providerMessageId: string): Promise<Email | null>;
   getEmail(userId: string, emailId: string): Promise<Email | null>;
   updateEmail(userId: string, emailId: string, values: Partial<Email>): Promise<void>;
   getEmailAISummary(userId: string, emailId: string): Promise<EmailAISummary | null>;

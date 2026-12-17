@@ -77,6 +77,31 @@ describe('Gmail MIME parsing', () => {
     expect(message.bodyHtml).not.toContain('<script>');
   });
 
+  it('decodes numeric entities once and removes invisible/control corruption', () => {
+    const source = 'Hello&#8199;world &#65279;\u0000&#847; &amp;lt;safe&amp;gt;';
+    const message = parseGmailMessage({
+      id: 'entities',
+      payload: {
+        mimeType: 'text/plain',
+        body: { data: Buffer.from(source, 'utf8').toString('base64url') },
+      },
+    });
+
+    expect(message.bodyText).toBe('Hello\u2007world  &lt;safe&gt;');
+  });
+
+  it('decodes HTML entities from HTML-only content while keeping markup safe', () => {
+    const message = parseGmailMessage({
+      id: 'html-entities',
+      payload: {
+        mimeType: 'text/html',
+        body: { data: Buffer.from('<p>One&nbsp;two &amp; three &#x1F600;</p>', 'utf8').toString('base64url') },
+      },
+    });
+    expect(message.bodyText).toBe('One\u00a0two & three \u{1F600}');
+    expect(message.bodyHtml).toContain('&amp;');
+  });
+
   it('neutralizes active content while preserving ordinary links', () => {
     const html = sanitizeHtml(
       '<p onclick="run()">Safe <a href="https://example.com">link</a><a href="javascript:alert(1)">bad</a></p><svg/onload=run()>',
@@ -285,6 +310,7 @@ describe('Gmail history read-state synchronization', () => {
 
     await expect(listHistory('access-token', '100')).resolves.toEqual({
       historyId: '200',
+      nextPageToken: null,
       newMessageIds: ['new'],
       changedMessageIds: ['changed-1', 'changed-2'],
       expired: false,
@@ -295,5 +321,29 @@ describe('Gmail history read-state synchronization', () => {
       'labelAdded',
       'labelRemoved',
     ]);
+  });
+
+  it('returns the next history page cursor instead of dropping additional history', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        historyId: '300', nextPageToken: 'page-2', history: [{ messagesAdded: [{ message: { id: 'page-1-message' } }] }],
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        historyId: '301', history: [{ messagesAdded: [{ message: { id: 'page-2-message' } }] }],
+      }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const first = await listHistory('access-token', '100', 50);
+    const second = await listHistory('access-token', '100', 50, first.nextPageToken ?? undefined);
+    expect(first.newMessageIds).toEqual(['page-1-message']);
+    expect(second.newMessageIds).toEqual(['page-2-message']);
+    expect(second.nextPageToken).toBeNull();
+    expect(new URL(String(fetchMock.mock.calls[1]?.[0])).searchParams.get('pageToken')).toBe('page-2');
+  });
+
+  it('reports expired history for controlled resynchronization', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message: 'History not found' } }), { status: 404 })));
+    await expect(listHistory('access-token', 'stale')).resolves.toMatchObject({
+      expired: true, historyId: null, nextPageToken: null,
+    });
   });
 });

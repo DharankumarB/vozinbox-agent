@@ -1,25 +1,16 @@
 import { jsonOk, withUser } from '@/lib/api';
 import { getStore } from '@/lib/store';
-import { analyzeEmailById } from '@/lib/services/agent';
+import { analysisVersion } from '@/lib/env';
+import { AppError } from '@/lib/errors';
 
 export const POST = withUser<{ id: string }>(
   async ({ auth, params }) => {
     const store = await getStore();
-    const result = await analyzeEmailById({
-      store,
-      userId: auth.id,
-      emailId: params.id,
-      timezone: auth.timezone,
-      force: true,
-    });
-
-    return jsonOk({
-      status: result.status,
-      taskId: result.taskId,
-      notifications: result.notifications,
-      changes: result.changes,
-      error: result.error,
-    });
+    const email = await store.getEmail(auth.id, params.id);
+    if (!email) throw new AppError('NOT_FOUND', { message: 'Email not found' });
+    await store.enqueueAnalysisJob(auth.id, email.id, analysisVersion(), true);
+    await store.updateEmail(auth.id, email.id, { analysis_state: 'PENDING' });
+    return jsonOk({ status: 'PENDING' });
   },
   { rateLimit: 'aiAnalysis' },
 );

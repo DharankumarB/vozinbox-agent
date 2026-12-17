@@ -22,6 +22,8 @@ import { getZonedParts } from '@/lib/analysis/dates';
 import { PRIORITY_WEIGHT } from '@/lib/types/domain';
 import type {
   AgentHealth,
+  AnalysisJob,
+  BackgroundJobRunInput,
   CredentialsInput,
   DailyAnalytics,
   DashboardCounters,
@@ -264,6 +266,41 @@ export class SupabaseStore implements Store {
     );
   }
 
+  async acquireAccountSyncLock(accountId: string, userId: string, token: string, leaseSeconds: number): Promise<boolean> {
+    return this.run<boolean>('acquireAccountSyncLock', this.client.rpc('acquire_account_sync_lock', {
+      p_account_id: accountId, p_user_id: userId, p_lock_token: token, p_lease_seconds: leaseSeconds,
+    }));
+  }
+
+  async releaseAccountSyncLock(accountId: string, token: string): Promise<void> {
+    await this.run<boolean>('releaseAccountSyncLock', this.client.rpc('release_account_sync_lock', {
+      p_account_id: accountId, p_lock_token: token,
+    }));
+  }
+
+  async enqueueAnalysisJob(userId: string, emailId: string, analysisVersion: string, retryFailed = false): Promise<void> {
+    await this.run('enqueueAnalysisJob', this.client.rpc('enqueue_email_analysis_job', {
+      p_user_id: userId, p_email_id: emailId, p_analysis_version: analysisVersion, p_retry_failed: retryFailed,
+    }));
+  }
+
+  async claimAnalysisJobs(workerToken: string, limit: number, leaseSeconds: number, configFingerprint: string | null = null): Promise<AnalysisJob[]> {
+    return this.run<AnalysisJob[]>('claimAnalysisJobs', this.client.rpc('claim_email_analysis_jobs', {
+      p_worker_token: workerToken, p_limit: limit, p_lease_seconds: leaseSeconds, p_config_fingerprint: configFingerprint,
+    }));
+  }
+
+  async settleAnalysisJob(jobId: string, workerToken: string, result: { retryAt: string | null; error: string | null; permanent: boolean; configFingerprint?: string | null }): Promise<void> {
+    await this.run<boolean>('settleAnalysisJob', this.client.rpc('settle_email_analysis_job', {
+      p_job_id: jobId, p_worker_token: workerToken, p_retry_at: result.retryAt, p_error: result.error, p_permanent: result.permanent,
+      p_config_fingerprint: result.configFingerprint ?? null,
+    }));
+  }
+
+  async logBackgroundJob(input: BackgroundJobRunInput): Promise<void> {
+    await this.run('logBackgroundJob', this.client.from('background_job_runs').insert(input));
+  }
+
   // ── Threads ───────────────────────────────────────────────────────────────
 
   async upsertThread(input: NewThreadInput): Promise<EmailThread> {
@@ -359,6 +396,11 @@ export class SupabaseStore implements Store {
         .select('*')
         .single(),
     );
+  }
+
+  async getEmailByProviderMessage(userId: string, provider: 'gmail' | 'outlook', providerMessageId: string): Promise<Email | null> {
+    return this.maybeRun<Email>('getEmailByProviderMessage', this.client.from('emails').select('*')
+      .eq('user_id', userId).eq('provider', provider).eq('provider_message_id', providerMessageId).maybeSingle());
   }
 
   async getEmail(userId: string, emailId: string): Promise<Email | null> {

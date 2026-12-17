@@ -46,10 +46,10 @@ export function EmailActionsBar({ emailId, isRead }: { emailId: string; isRead: 
         return;
       }
       toast.push(
-        payload.data.status === 'FAILED'
-          ? 'Analysis failed. The previous result has been kept.'
-          : payload.data.status === 'NEEDS_REVIEW'
-            ? 'Analysis complete — some details need your review.'
+        payload.data.status === 'PENDING'
+          ? 'Analysis queued. The result will appear when processing finishes.'
+          : payload.data.status === 'FAILED'
+            ? 'Analysis failed. The previous result has been kept.'
             : 'Analysis complete.',
         payload.data.status === 'FAILED' ? 'error' : 'success',
       );

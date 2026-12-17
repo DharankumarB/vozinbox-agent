@@ -101,7 +101,7 @@ Environment Variables** for Production (and Preview if previews should use a sep
 | `NEXT_PUBLIC_APP_URL` | Yes | Canonical production origin, e.g. `https://your-domain.vercel.app`; used for OAuth redirect URLs |
 | `NEXT_PUBLIC_SUPABASE_URL` | Yes | Supabase project URL |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Yes | Supabase anon/publishable key |
-| `SUPABASE_SERVICE_ROLE_KEY` | Recommended | Server-side background jobs and privileged Supabase operations; keep server-only |
+| `SUPABASE_SERVICE_ROLE_KEY` | Required for workers | Server-side scheduled sync, database leases, and analysis queue claims; keep server-only |
 
 For Gmail, also configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and a unique 32-byte
 `TOKEN_ENCRYPTION_KEY`. Add
@@ -200,13 +200,23 @@ degraded, the rules-engine result is stored, and the UI says so — it never sil
 
 ### 4.4 Scheduled sync (optional)
 
-`/api/cron/sync` requires `CRON_SECRET` (as `Authorization: Bearer …` or `?secret=`), walks accounts
-whose sync interval has elapsed, and never runs more than `AGENT_MAX_EMAILS_PER_SYNC` messages per
-account. Point any scheduler at it:
+`/api/cron/sync` requires `CRON_SECRET` as `Authorization: Bearer …`, walks due accounts, and persists
+emails plus analysis jobs before returning. Account locks use Postgres leases; page checkpoints remain
+unchanged after message-level failures. `/api/cron/analysis` claims jobs using `FOR UPDATE SKIP LOCKED`
+and processes at bounded concurrency. The repository configures sync every five minutes and analysis
+every minute. Vercel Hobby permits only daily cron jobs; use Pro/Enterprise or an external scheduler:
 
 ```
-*/15 * * * * curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://YOUR-DOMAIN/api/cron/sync
+*/5 * * * * curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://YOUR-DOMAIN/api/cron/sync
+* * * * * curl -fsS -H "Authorization: Bearer $CRON_SECRET" https://YOUR-DOMAIN/api/cron/analysis
 ```
+
+Vercel sends the configured `CRON_SECRET` in the Authorization header. The schedule takes effect only
+after deployment and a successful invocation; configuring the repository does not activate it locally.
+Tune worker limits with `ANALYSIS_QUEUE_CONCURRENCY` (1–8) and `ANALYSIS_QUEUE_BATCH_SIZE` (1–50).
+Apply every migration through `0012_background_job_telemetry.sql` before enabling either scheduled route.
+Permanent AI credential/access failures are held without repeated calls and requeued when the AI key,
+endpoint, model, or `AGENT_ANALYSIS_CONFIG_VERSION` changes.
 
 ---
 

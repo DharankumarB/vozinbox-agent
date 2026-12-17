@@ -25,6 +25,8 @@ import { PRIORITY_WEIGHT } from '@/lib/types/domain';
 import { buildDedupeKey } from '@/lib/analysis/dedupe';
 import type {
   AgentHealth,
+  AnalysisJob,
+  BackgroundJobRunInput,
   CredentialsInput,
   DailyAnalytics,
   DashboardCounters,
@@ -79,6 +81,9 @@ interface LocalDatabase {
   runs: AgentRun[];
   agentActions: AgentAction[];
   integrationEvents: IntegrationEvent[];
+  analysisJobs: Array<AnalysisJob & { status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'FAILED'; next_attempt_at: string; lease_owner: string | null; lease_expires_at: string | null; last_error: string | null; failure_fingerprint: string | null }>;
+  syncLocks: Array<{ account_id: string; user_id: string; token: string; expires_at: string }>;
+  backgroundJobRuns: BackgroundJobRunInput[];
 }
 
 export interface LocalUser {
@@ -110,6 +115,9 @@ const EMPTY_DB: LocalDatabase = {
   runs: [],
   agentActions: [],
   integrationEvents: [],
+  analysisJobs: [],
+  syncLocks: [],
+  backgroundJobRuns: [],
 };
 
 const DATA_DIR = process.env.VOZINBOX_LOCAL_DIR ?? path.join(process.cwd(), '.vozinbox-dev');
@@ -151,6 +159,71 @@ const now = (): string => new Date().toISOString();
 
 export class LocalStore implements Store {
   readonly kind = 'local' as const;
+
+  async acquireAccountSyncLock(accountId: string, userId: string, token: string, leaseSeconds: number): Promise<boolean> {
+    const db = await load();
+    const current = db.syncLocks.find((lock) => lock.account_id === accountId);
+    if (current && Date.parse(current.expires_at) > Date.now()) return false;
+    const account = db.accounts.find((item) => item.id === accountId && item.user_id === userId && item.status === 'CONNECTED');
+    if (!account) return false;
+    const lock = { account_id: accountId, user_id: userId, token, expires_at: new Date(Date.now() + leaseSeconds * 1000).toISOString() };
+    if (current) Object.assign(current, lock); else db.syncLocks.push(lock);
+    await persist();
+    return true;
+  }
+
+  async releaseAccountSyncLock(accountId: string, token: string): Promise<void> {
+    const db = await load();
+    db.syncLocks = db.syncLocks.filter((lock) => lock.account_id !== accountId || lock.token !== token);
+    await persist();
+  }
+
+  async enqueueAnalysisJob(userId: string, emailId: string, analysisVersion: string, retryFailed = false): Promise<void> {
+    const db = await load();
+    const existing = db.analysisJobs.find((job) => job.email_id === emailId && job.analysis_version === analysisVersion);
+    if (existing) {
+      if (retryFailed && (existing.status === 'FAILED' || existing.status === 'COMPLETED')) {
+        Object.assign(existing, { status: 'PENDING' as const, attempts: 0, next_attempt_at: now(), lease_owner: null, lease_expires_at: null, last_error: null, failure_fingerprint: null });
+      }
+      await persist();
+      return;
+    }
+    if (!db.emails.some((email) => email.id === emailId && email.user_id === userId)) throw new AppError('NOT_FOUND', { message: 'Email not found for analysis queue' });
+    db.analysisJobs.push({ id: randomUUID(), user_id: userId, email_id: emailId, analysis_version: analysisVersion, attempts: 0, status: 'PENDING', next_attempt_at: now(), lease_owner: null, lease_expires_at: null, last_error: null, failure_fingerprint: null });
+    await persist();
+  }
+
+  async claimAnalysisJobs(workerToken: string, limit: number, leaseSeconds: number, configFingerprint: string | null = null): Promise<AnalysisJob[]> {
+    const db = await load();
+    const timestamp = Date.now();
+    if (configFingerprint) {
+      for (const job of db.analysisJobs) {
+        const authFailure = job.last_error?.includes('AI_AUTH_FAILED') || job.last_error?.includes('AI_ACCESS_DENIED');
+        if (job.status === 'FAILED' && authFailure && job.failure_fingerprint !== configFingerprint) {
+          Object.assign(job, { status: 'PENDING' as const, attempts: 0, next_attempt_at: now(), lease_owner: null, lease_expires_at: null, last_error: null, failure_fingerprint: null });
+        }
+      }
+    }
+    const claimed = db.analysisJobs.filter((job) => job.attempts < 8 && Date.parse(job.next_attempt_at) <= timestamp && (job.status === 'PENDING' || (job.status === 'PROCESSING' && Date.parse(job.lease_expires_at ?? '') <= timestamp))).sort((a, b) => a.next_attempt_at.localeCompare(b.next_attempt_at)).slice(0, Math.max(1, Math.min(limit, 50)));
+    for (const job of claimed) Object.assign(job, { status: 'PROCESSING' as const, attempts: job.attempts + 1, lease_owner: workerToken, lease_expires_at: new Date(timestamp + leaseSeconds * 1000).toISOString() });
+    if (claimed.length) await persist();
+    return claimed.map(({ id, user_id, email_id, analysis_version, attempts }) => ({ id, user_id, email_id, analysis_version, attempts }));
+  }
+
+  async settleAnalysisJob(jobId: string, workerToken: string, result: { retryAt: string | null; error: string | null; permanent: boolean; configFingerprint?: string | null }): Promise<void> {
+    const db = await load();
+    const job = db.analysisJobs.find((item) => item.id === jobId && item.status === 'PROCESSING' && item.lease_owner === workerToken);
+    if (!job) return;
+    Object.assign(job, { status: result.error === null ? 'COMPLETED' as const : result.permanent || job.attempts >= 8 ? 'FAILED' as const : 'PENDING' as const, next_attempt_at: result.retryAt ?? now(), last_error: result.error, failure_fingerprint: result.permanent ? result.configFingerprint ?? null : null, lease_owner: null, lease_expires_at: null });
+    await persist();
+  }
+
+  async logBackgroundJob(input: BackgroundJobRunInput): Promise<void> {
+    const db = await load();
+    db.backgroundJobRuns.push(input);
+    if (db.backgroundJobRuns.length > 500) db.backgroundJobRuns.splice(0, db.backgroundJobRuns.length - 500);
+    await persist();
+  }
 
   // ── Users (auth support for local mode) ───────────────────────────────────
 
@@ -314,6 +387,8 @@ export class LocalStore implements Store {
       status: input.status ?? 'CONNECTED',
       scopes: input.scopes,
       last_sync_at: null,
+      last_sync_attempt_at: null,
+      last_sync_failed_at: null,
       last_sync_status: null,
       last_sync_error: null,
       last_history_id: null,
@@ -501,6 +576,11 @@ export class LocalStore implements Store {
     db.emails.push(email);
     await persist();
     return email;
+  }
+
+  async getEmailByProviderMessage(userId: string, provider: 'gmail' | 'outlook', providerMessageId: string): Promise<Email | null> {
+    const db = await load();
+    return db.emails.find((email) => email.user_id === userId && email.provider === provider && email.provider_message_id === providerMessageId) ?? null;
   }
 
   async getEmail(userId: string, emailId: string): Promise<Email | null> {
@@ -1240,7 +1320,10 @@ export class LocalStore implements Store {
     db.agentActions = drop(db.agentActions, 'agent_actions', (row) => (row as AgentAction).user_id === userId);
     db.runs = drop(db.runs, 'agent_runs', (row) => (row as AgentRun).user_id === userId);
     db.actions = drop(db.actions, 'email_actions', (row) => (row as EmailActionRow).user_id === userId);
+    db.analysisJobs = drop(db.analysisJobs, 'email_analysis_jobs', (row) => row.user_id === userId);
+    db.syncLocks = drop(db.syncLocks, 'account_sync_locks', (row) => row.user_id === userId);
     db.analyses = drop(db.analyses, 'email_analysis', (row) => (row as EmailAnalysis).user_id === userId);
+    db.aiSummaries = drop(db.aiSummaries, 'email_ai_summaries', (row) => (row as EmailAISummary).user_id === userId);
     db.history = drop(db.history, 'email_analysis_history', (row) => row.user_id === userId);
     db.emails = drop(db.emails, 'emails', (row) => (row as Email).user_id === userId);
     db.threads = drop(db.threads, 'email_threads', (row) => (row as EmailThread).user_id === userId);
@@ -1272,7 +1355,7 @@ function buildDefaultPreferences(userId: string): UserPreferences {
     notify_meeting: true,
     notify_project: true,
     notify_information: false,
-    sync_interval_minutes: 15,
+    sync_interval_minutes: 5,
     important_senders: [],
     ignored_senders: [],
     created_at: timestamp,

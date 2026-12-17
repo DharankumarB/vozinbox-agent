@@ -9,14 +9,15 @@ import { syncUserAccounts } from '@/lib/services/agent';
  * Optional background sync endpoint (§26).
  *
  * Protected by CRON_SECRET and intended to be called by a scheduler. Accounts
- * that are not due yet are skipped according to `sync_interval_minutes`.
+ * accounts are considered on each five-minute scheduler tick. The per-user
+ * interval remains available as a preference for deployments with slower jobs.
  */
 export async function GET(request: Request): Promise<NextResponse> {
+  const startedAt = Date.now();
+  const startedIso = new Date(startedAt).toISOString();
   try {
     const secret = cronSecret();
-    const provided =
-      request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') ??
-      new URL(request.url).searchParams.get('secret');
+    const provided = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
 
     if (!secret || provided !== secret) {
       throw new AppError('FORBIDDEN', { message: 'Invalid cron secret' });
@@ -25,23 +26,55 @@ export async function GET(request: Request): Promise<NextResponse> {
     const store = await getStore();
     const dueUsers = await findDueUsers(store);
     const results: Array<{ userId: string; summaries: unknown }> = [];
+    const failedUsers: string[] = [];
 
     for (const userId of dueUsers) {
-      const profile = await store.getProfile(userId);
-      const summaries = await syncUserAccounts({
-        store,
-        userId,
-        timezone: profile?.timezone ?? 'UTC',
-      });
-      results.push({ userId, summaries });
+      try {
+        const profile = await store.getProfile(userId);
+        const summaries = await syncUserAccounts({ store, userId, timezone: profile?.timezone ?? 'Asia/Kolkata' });
+        if (summaries.some((summary) => summary.status === 'FAILED' || summary.status === 'PARTIAL')) failedUsers.push(userId);
+        results.push({ userId, summaries });
+      } catch (error) {
+        failedUsers.push(userId);
+        logger.error('cron.sync_user_failed', { userId, detail: toAppError(error).message });
+      }
     }
 
-    return NextResponse.json({ ok: true, data: { processed: results.length, results } });
+    const summaries = results.flatMap((result) => result.summaries as Array<{ accountId: string; status: string; fetched: number; created: number }>);
+    const failedAccounts = summaries.filter((summary) => summary.status === 'FAILED' || summary.status === 'PARTIAL').map((summary) => summary.accountId);
+    const completedAt = new Date();
+    const data = {
+      processedUsers: results.length,
+      accountsProcessed: summaries.length,
+      emailsImported: summaries.reduce((count, summary) => count + summary.created, 0),
+      failedAccounts,
+      failedUsers,
+      lastSuccessfulSync: summaries.some((summary) => summary.status === 'SUCCESS') ? completedAt.toISOString() : null,
+      lastFailedSync: failedAccounts.length ? completedAt.toISOString() : null,
+      durationMs: Date.now() - startedAt,
+      nextScheduledExecution: nextFiveMinuteBoundary(completedAt),
+      results,
+    };
+    const runStatus = failedAccounts.length === 0 ? 'SUCCESS' : summaries.some((summary) => summary.status === 'SUCCESS') ? 'PARTIAL' : 'FAILED';
+    await store.logBackgroundJob({
+      worker: 'gmail-sync', started_at: startedIso, finished_at: completedAt.toISOString(), status: runStatus,
+      duration_ms: data.durationMs, accounts_processed: data.accountsProcessed, emails_imported: data.emailsImported,
+      failed_accounts: failedAccounts, next_scheduled_at: data.nextScheduledExecution,
+    });
+    logger.info('cron.sync_completed', { ...data, results: undefined });
+    return NextResponse.json({ ok: true, data });
   } catch (error) {
     const appError = toAppError(error);
-    logger.warn('cron.sync_failed', { code: appError.code, detail: appError.message });
+    logger.warn('cron.sync_failed', { code: appError.code, detail: appError.message, durationMs: Date.now() - startedAt });
     return NextResponse.json(appError.toResponse(), { status: appError.status });
   }
+}
+
+function nextFiveMinuteBoundary(from: Date): string {
+  const next = new Date(from);
+  next.setSeconds(0, 0);
+  next.setMinutes(Math.floor(next.getMinutes() / 5) * 5 + 5);
+  return next.toISOString();
 }
 
 /**
@@ -55,11 +88,12 @@ async function findDueUsers(store: Awaited<ReturnType<typeof getStore>>): Promis
   // The store API is user-scoped by design; cron therefore walks a bounded set of
   // known accounts. `listAccounts` for a user is cheap, so we use the profile
   // table via a dedicated helper when available, otherwise fall back to skipping.
-  const candidateUserIds = await store.listCronCandidates(25);
+  const candidateUserIds = await store.listCronCandidates(100);
   for (const userId of candidateUserIds) {
     const accounts = await store.listAccounts(userId);
-    const preferences = await store.getPreferences(userId);
-    const intervalMs = (preferences.sync_interval_minutes ?? 15) * 60_000;
+    // The deployment cron runs every five minutes; never inherit the old
+    // fifteen-minute default from accounts created before the scheduler existed.
+    const intervalMs = 5 * 60_000;
     const isDue = accounts.some((account) => {
       if (account.status !== 'CONNECTED') return false;
       if (!account.last_sync_at) return true;

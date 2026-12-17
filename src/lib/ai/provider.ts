@@ -188,7 +188,7 @@ async function performRequest(
     });
 
     if (!response.ok) {
-      const detail = await safeErrorText(response);
+      const detail = (await safeErrorText(response)).replaceAll(config.apiKey, '[REDACTED]');
       const code = response.status;
       logger.error('ai.request_failed', {
         operation: options.operation ?? 'unknown',
@@ -196,15 +196,30 @@ async function performRequest(
         detail,
       });
       if (code === 429) {
+        const quota = /quota|billing|insufficient[_ ]quota|payment/i.test(detail);
         throw new AppError('PROVIDER_RATE_LIMITED', {
-          message: `AI provider rate limited: ${detail}`,
-          userMessage: 'The AI service is busy right now. Please try again in a moment.',
+          message: `AI provider ${quota ? 'quota/billing limit' : 'rate limited'} (HTTP 429): ${detail}`,
+          userMessage: quota
+            ? 'The AI provider has reached its quota or billing limit. Check provider usage and billing.'
+            : 'The AI service is rate limited right now. Please try again in a moment.',
         });
       }
-      if (code === 401 || code === 403) {
+      if (code === 401) {
+        throw new AppError('AI_AUTH_FAILED', {
+          message: `AI provider rejected credentials (HTTP 401): ${detail}`,
+          userMessage: 'The AI provider rejected the API key (HTTP 401). Check AI_API_KEY and the selected provider.',
+        });
+      }
+      if (code === 402) {
         throw new AppError('AI_FAILED', {
-          message: `AI provider rejected credentials: ${detail}`,
-          userMessage: 'The AI provider rejected our credentials. Please check the API key configuration.',
+          message: `AI provider reported a billing or quota error (HTTP 402): ${detail}`,
+          userMessage: 'The AI provider reports a billing or quota problem. Check the provider account and usage limits.',
+        });
+      }
+      if (code === 403) {
+        throw new AppError('AI_ACCESS_DENIED', {
+          message: `AI provider denied access (HTTP 403): ${detail}`,
+          userMessage: 'The AI provider denied this request. Check model access, project permissions, and billing.',
         });
       }
       throw new AppError('AI_FAILED', {
